@@ -119,6 +119,10 @@ export function EvaluationReport({ stats, jobId }: { stats?: JobStats; jobId?: s
   const reportPassed = stats.evaluationResult === "pass";
   const reportFailed = stats.evaluationResult === "fail";
   const judgeAudit = stats.judgeAudit;
+  const semanticMetric = stats.evaluationMetrics.find(
+    (metric) => metric.key === "semantic_correctness",
+  );
+  const judgeUnavailable = semanticMetric?.detail.includes("AI Judge was unavailable") ?? false;
   const judge = judgeAudit ? judgePresentation[judgeAudit.verdict] : undefined;
   const visibleJudgeAnomalies = judgeAudit?.flaggedAnomalies.slice(0, MAX_VISIBLE_JUDGE_ANOMALIES) ?? [];
   const judgeAnomaliesTruncated = Boolean(
@@ -208,7 +212,9 @@ export function EvaluationReport({ stats, jobId }: { stats?: JobStats; jobId?: s
               <div>
                 <h3 className="text-sm font-medium" id="ai-judge-audit-title">AI Judge Audit</h3>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  An AI Judge audit was not recorded for this run. Existing deterministic evaluation results remain available below.
+                  {judgeUnavailable
+                    ? "The AI Judge response was unavailable or did not pass evidence validation. Deterministic evaluation results were retained."
+                    : "An AI Judge audit was not recorded for this run. Existing deterministic evaluation results remain available below."}
                 </p>
               </div>
             </div>

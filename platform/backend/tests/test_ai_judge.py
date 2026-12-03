@@ -6,7 +6,12 @@ from app.api.generation import _evaluation_report_html, _evaluation_report_paylo
 from app.evaluation import ai_judge
 from app.evaluation.ai_judge import JudgeAuditOutcome
 from app.job_queue import LostLease
-from app.models.scenario import JudgeAuditResult, JobStats, ScenarioConfiguration
+from app.models.scenario import (
+    EvaluationMetric,
+    JudgeAuditResult,
+    JobStats,
+    ScenarioConfiguration,
+)
 from app.services import generation as generation_service
 from app.services.generation import _evaluation_metrics
 
@@ -108,6 +113,45 @@ def _stats(judge_audit=None):
     })
 
 
+def _structured_audit(
+    *,
+    score=1.0,
+    verdict="pass",
+    reasoning="The sampled workflows are semantically plausible.",
+    findings=None,
+):
+    return ai_judge._StructuredJudgeAudit.model_validate({
+        "score": score,
+        "verdict": verdict,
+        "reasoning": reasoning,
+        "findings": findings or [],
+    })
+
+
+def _clinical_finding(workflow, legacy_explanation=None):
+    patient = workflow["tables"]["Patient"][0]
+    claim = workflow["tables"]["Claim"][0]
+    finding = {
+        "conflictType": "diagnosis_procedure_conflict",
+        "workflowId": workflow["workflowId"],
+        "evidence": [
+            {
+                "table": "Patient",
+                "field": "diagnosis",
+                "observedValue": patient["diagnosis"],
+            },
+            {
+                "table": "Claim",
+                "field": "procedure",
+                "observedValue": claim["procedure"],
+            },
+        ],
+    }
+    if legacy_explanation is not None:
+        finding["explanation"] = legacy_explanation
+    return finding
+
+
 def test_judge_audit_result_validates_bounds_and_aliases():
     result = JudgeAuditResult.model_validate({
         "score": 0.85,
@@ -137,9 +181,438 @@ def test_judge_prompt_separates_semantic_and_deterministic_responsibilities():
     assert "Deterministic validators separately enforce" in prompt
     assert "numeric minimums and maximums" in prompt
     assert "date and temporal ordering" in prompt
+    assert "state transitions" in prompt
     assert "referential integrity" in prompt
     assert "Do not re-evaluate those checks" in prompt
     assert "leave it to the deterministic validators" in prompt
+    assert "Do not infer lifecycle progression" in prompt
+    assert "more common in another population" in prompt
+    assert "Cross-domain conflicts require evidence from at least two tables" in prompt
+    assert "Assess the complete sample rather than only the worst examples" in prompt
+    assert "Do not write a free-text explanation" in prompt
+    assert "normally plausible" in prompt
+    assert "not by itself evidence of a semantic conflict" in prompt
+    assert "Use the most specific applicable conflict type" in prompt
+    assert "Opaque billing, diagnosis, procedure, product, or other code-only" in prompt
+    assert "Rarity is not contradiction" in prompt
+    assert "premature ovarian failure" in prompt
+    assert "mere presence of sex or gender is not a conflict" in prompt
+    assert "pregnancy care for a cited male patient" in prompt
+
+
+def test_model_output_schema_requests_only_structured_findings():
+    schema = ai_judge._StructuredJudgeAudit.model_json_schema()
+    finding_schema = schema["$defs"]["_JudgeFinding"]
+
+    assert set(schema["properties"]) == {"findings"}
+    assert set(finding_schema["properties"]) == {
+        "conflictType",
+        "workflowId",
+        "evidence",
+    }
+    assert "reasoning" not in schema["properties"]
+    assert "explanation" not in finding_schema["properties"]
+
+
+@pytest.mark.parametrize(
+    "conflict_type,evidence_roles,evidence_tables",
+    [
+        (
+            "specialty_procedure_conflict",
+            {"specialty", "procedure"},
+            {"visit", "procedure"},
+        ),
+        (
+            "diagnosis_procedure_conflict",
+            {"diagnosis", "procedure"},
+            {"visit", "procedure"},
+        ),
+        ("cross_domain_conflict", set(), {"product", "refund"}),
+    ],
+)
+def test_conflict_types_accept_only_their_required_evidence(
+    conflict_type, evidence_roles, evidence_tables
+):
+    finding = ai_judge._JudgeFinding.model_validate({
+        "conflictType": conflict_type,
+        "workflowId": "id_workflow",
+        "evidence": [
+            {"table": "First", "field": "first", "observedValue": "one"},
+            {"table": "Second", "field": "second", "observedValue": "two"},
+        ],
+    })
+
+    ai_judge._validate_finding_scope(finding, evidence_roles, evidence_tables)
+
+
+@pytest.mark.parametrize(
+    "sex,clinical_field,clinical_value",
+    [
+        ("male", "diagnosis", "Pregnancy requiring prenatal care"),
+        ("female", "procedure_name", "Prostate biopsy"),
+    ],
+)
+def test_sex_conflict_accepts_explicitly_incompatible_clinical_concept(
+    sex, clinical_field, clinical_value
+):
+    finding = ai_judge._JudgeFinding.model_validate({
+        "conflictType": "sex_clinical_conflict",
+        "workflowId": "id_workflow",
+        "evidence": [
+            {
+                "table": "Patient",
+                "field": "gender",
+                "observedValue": sex,
+            },
+            {
+                "table": "Visit",
+                "field": clinical_field,
+                "observedValue": clinical_value,
+            },
+        ],
+    })
+
+    ai_judge._validate_finding_scope(
+        finding,
+        {"sex", "diagnosis" if clinical_field == "diagnosis" else "procedure"},
+        {"patient", "visit"},
+    )
+
+
+@pytest.mark.parametrize(
+    "sex,clinical_value",
+    [
+        (
+            "female",
+            "Declining health in a geriatric patient with pediatric care documentation",
+        ),
+        ("male", "Routine follow-up for stable diabetes"),
+        ("unknown", "Pregnancy requiring prenatal care"),
+    ],
+)
+def test_incidental_or_unsupported_sex_findings_complete_as_pass(
+    sex, clinical_value
+):
+    workflows = [{
+        "workflowId": "id_workflow",
+        "path": "default",
+        "tables": {
+            "Patient": [{"gender": sex}],
+            "Visit": [{"diagnosis": clinical_value}],
+        },
+    }]
+    audit = _structured_audit(findings=[{
+        "conflictType": "sex_clinical_conflict",
+        "workflowId": "id_workflow",
+        "evidence": [
+            {
+                "table": "Patient",
+                "field": "gender",
+                "observedValue": sex,
+            },
+            {
+                "table": "Visit",
+                "field": "diagnosis",
+                "observedValue": clinical_value,
+            },
+        ],
+    }])
+
+    result = ai_judge._validated_public_audit(audit, workflows)
+
+    assert result.score == 1.0
+    assert result.verdict == "pass"
+    assert result.flagged_anomalies == []
+    assert result.reasoning.endswith("1 model finding did not qualify.")
+
+
+def test_five_explicit_sex_conflicts_fail_twenty_five_workflow_sample():
+    workflows = [
+        {
+            "workflowId": f"id_workflow_{index}",
+            "path": "default",
+            "tables": {
+                "Patient": [{"gender": "male"}],
+                "Visit": [{
+                    "diagnosis": (
+                        "Pregnancy requiring prenatal care"
+                        if index < 5
+                        else "Routine preventive visit"
+                    )
+                }],
+            },
+        }
+        for index in range(25)
+    ]
+    findings = [
+        {
+            "conflictType": "sex_clinical_conflict",
+            "workflowId": workflow["workflowId"],
+            "evidence": [
+                {
+                    "table": "Patient",
+                    "field": "gender",
+                    "observedValue": "male",
+                },
+                {
+                    "table": "Visit",
+                    "field": "diagnosis",
+                    "observedValue": "Pregnancy requiring prenatal care",
+                },
+            ],
+        }
+        for workflow in workflows[:5]
+    ]
+
+    result = ai_judge._validated_public_audit(
+        _structured_audit(findings=findings), workflows
+    )
+
+    assert result.score == 0.8
+    assert result.verdict == "fail"
+    assert len(result.flagged_anomalies) == 5
+
+
+def test_valid_sex_conflict_survives_nonqualifying_sex_finding():
+    workflows = [
+        {
+            "workflowId": "id_valid",
+            "path": "default",
+            "tables": {
+                "Patient": [{"gender": "male"}],
+                "Visit": [{"diagnosis": "Pregnancy requiring prenatal care"}],
+            },
+        },
+        {
+            "workflowId": "id_nonqualifying",
+            "path": "default",
+            "tables": {
+                "Patient": [{"gender": "female"}],
+                "Visit": [{"diagnosis": "Geriatric patient with pediatric care"}],
+            },
+        },
+    ]
+    findings = [
+        {
+            "conflictType": "sex_clinical_conflict",
+            "workflowId": workflow["workflowId"],
+            "evidence": [
+                {
+                    "table": "Patient",
+                    "field": "gender",
+                    "observedValue": workflow["tables"]["Patient"][0]["gender"],
+                },
+                {
+                    "table": "Visit",
+                    "field": "diagnosis",
+                    "observedValue": workflow["tables"]["Visit"][0]["diagnosis"],
+                },
+            ],
+        }
+        for workflow in workflows
+    ]
+
+    result = ai_judge._validated_public_audit(
+        _structured_audit(findings=findings), workflows
+    )
+
+    assert result.score == 0.5
+    assert result.verdict == "fail"
+    assert len(result.flagged_anomalies) == 1
+    assert "id_valid" in result.flagged_anomalies[0]
+    assert "id_nonqualifying" not in result.flagged_anomalies[0]
+    assert result.reasoning.endswith("1 model finding did not qualify.")
+
+
+def test_age_conflict_accepts_explicitly_incompatible_age_label():
+    finding = ai_judge._JudgeFinding.model_validate({
+        "conflictType": "age_diagnosis_conflict",
+        "workflowId": "id_workflow",
+        "evidence": [
+            {
+                "table": "Patient",
+                "field": "derived_age_group",
+                "observedValue": "older_adult",
+            },
+            {
+                "table": "Visit",
+                "field": "diagnosis",
+                "observedValue": "Pediatric check-up",
+            },
+        ],
+    })
+
+    ai_judge._validate_finding_scope(
+        finding,
+        {"age", "diagnosis"},
+        {"patient", "visit"},
+    )
+
+
+@pytest.mark.parametrize(
+    "age_group,diagnosis",
+    [
+        ("young_adult", "Menopause symptoms at age 18"),
+        ("18-20", "Premature ovarian failure"),
+        ("young_adult", "Early-onset osteoporosis"),
+    ],
+)
+def test_rare_but_possible_age_findings_complete_as_pass(age_group, diagnosis):
+    workflows = [{
+        "workflowId": "id_workflow",
+        "path": "default",
+        "tables": {
+            "Patient": [{"derived_age_group": age_group}],
+            "Visit": [{"diagnosis": diagnosis}],
+        },
+    }]
+    audit = _structured_audit(findings=[{
+        "conflictType": "age_diagnosis_conflict",
+        "workflowId": "id_workflow",
+        "evidence": [
+            {
+                "table": "Patient",
+                "field": "derived_age_group",
+                "observedValue": age_group,
+            },
+            {
+                "table": "Visit",
+                "field": "diagnosis",
+                "observedValue": diagnosis,
+            },
+        ],
+    }])
+
+    result = ai_judge._validated_public_audit(audit, workflows)
+
+    assert result.score == 1.0
+    assert result.verdict == "pass"
+    assert result.flagged_anomalies == []
+    assert result.reasoning == (
+        "No validated semantic anomalies were found across 1 sampled workflow. "
+        "1 model finding did not qualify."
+    )
+
+
+@pytest.mark.parametrize(
+    "age_group,diagnosis",
+    [
+        ("older_adult", "Pediatric check-up"),
+        ("child", "Geriatric assessment"),
+    ],
+)
+def test_explicit_age_restriction_conflicts_remain_anomalies(age_group, diagnosis):
+    workflows = [{
+        "workflowId": "id_workflow",
+        "path": "default",
+        "tables": {
+            "Patient": [{"derived_age_group": age_group}],
+            "Visit": [{"diagnosis": diagnosis}],
+        },
+    }]
+    audit = _structured_audit(findings=[{
+        "conflictType": "age_diagnosis_conflict",
+        "workflowId": "id_workflow",
+        "evidence": [
+            {
+                "table": "Patient",
+                "field": "derived_age_group",
+                "observedValue": age_group,
+            },
+            {
+                "table": "Visit",
+                "field": "diagnosis",
+                "observedValue": diagnosis,
+            },
+        ],
+    }])
+
+    result = ai_judge._validated_public_audit(audit, workflows)
+
+    assert result.score == 0.0
+    assert result.verdict == "fail"
+    assert len(result.flagged_anomalies) == 1
+    assert "age group conflicts with the diagnosis" in result.flagged_anomalies[0]
+
+
+def test_valid_age_conflict_survives_nonqualifying_age_finding():
+    workflows = [
+        {
+            "workflowId": "id_valid",
+            "path": "default",
+            "tables": {
+                "Patient": [{"derived_age_group": "older_adult"}],
+                "Visit": [{"diagnosis": "Pediatric check-up"}],
+            },
+        },
+        {
+            "workflowId": "id_nonqualifying",
+            "path": "default",
+            "tables": {
+                "Patient": [{"derived_age_group": "young_adult"}],
+                "Visit": [{"diagnosis": "Premature ovarian failure"}],
+            },
+        },
+    ]
+    findings = [
+        {
+            "conflictType": "age_diagnosis_conflict",
+            "workflowId": workflow["workflowId"],
+            "evidence": [
+                {
+                    "table": "Patient",
+                    "field": "derived_age_group",
+                    "observedValue": workflow["tables"]["Patient"][0][
+                        "derived_age_group"
+                    ],
+                },
+                {
+                    "table": "Visit",
+                    "field": "diagnosis",
+                    "observedValue": workflow["tables"]["Visit"][0]["diagnosis"],
+                },
+            ],
+        }
+        for workflow in workflows
+    ]
+
+    result = ai_judge._validated_public_audit(
+        _structured_audit(findings=findings),
+        workflows,
+    )
+
+    assert result.score == 0.5
+    assert result.verdict == "fail"
+    assert len(result.flagged_anomalies) == 1
+    assert "id_valid" in result.flagged_anomalies[0]
+    assert "id_nonqualifying" not in result.flagged_anomalies[0]
+    assert result.reasoning.endswith("1 model finding did not qualify.")
+
+
+@pytest.mark.parametrize(
+    "conflict_type,evidence_roles,evidence_tables",
+    [
+        ("age_diagnosis_conflict", {"diagnosis"}, {"patient", "visit"}),
+        ("sex_clinical_conflict", {"sex"}, {"patient", "visit"}),
+        ("specialty_procedure_conflict", {"procedure"}, {"visit", "procedure"}),
+        ("diagnosis_procedure_conflict", {"diagnosis"}, {"visit", "procedure"}),
+        ("cross_domain_conflict", set(), {"refund"}),
+    ],
+)
+def test_conflict_types_reject_incomplete_evidence(
+    conflict_type, evidence_roles, evidence_tables
+):
+    finding = ai_judge._JudgeFinding.model_validate({
+        "conflictType": conflict_type,
+        "workflowId": "id_workflow",
+        "evidence": [
+            {"table": "First", "field": "first", "observedValue": "one"},
+            {"table": "Second", "field": "second", "observedValue": "two"},
+        ],
+    })
+
+    with pytest.raises(ValueError):
+        ai_judge._validate_finding_scope(finding, evidence_roles, evidence_tables)
 
 
 def test_workflow_sampling_is_path_aware_deterministic_and_minimized():
@@ -156,11 +629,89 @@ def test_workflow_sampling_is_path_aware_deterministic_and_minimized():
     assert "@example.test" not in serialized
     assert "scenario_instance_id" not in serialized
     assert "scenario_path" not in serialized
+    assert "patient_id" not in serialized
+    assert "claim_id" not in serialized
+    assert all(
+        row["age_group"] in {
+            "young_adult", "adult", "older_adult", "senior"
+        }
+        for workflow in first
+        for row in workflow["tables"]["Patient"]
+    )
 
     complete = ai_judge.complete_workflows(tables, scenario)
     short_path = next(item for item in complete if item["path"] == "patient_only")
     assert set(short_path["tables"]) == {"Patient"}
     assert len(complete) == 31
+
+
+def test_semantic_projection_isolated_from_source_and_deterministic_fields():
+    scenario = _scenario(30)
+    scenario.schemas["Patient"]["birth_date"] = "date"
+    scenario.schemas["Patient"]["risk_score"] = {
+        "type": "float",
+        "constraints": {"min": 0.0, "max": 1.0},
+    }
+    scenario.schemas["Claim"].update({
+        "claim_date": "date",
+        "billed_amount": {"type": "float", "constraints": {"min": 100}},
+        "status": "text",
+    })
+    tables = _tables()
+    tables["Patient"]["birth_date"] = "1980-01-02"
+    tables["Patient"]["risk_score"] = 0.75
+    tables["Claim"]["claim_date"] = "2026-11-10"
+    tables["Claim"]["billed_amount"] = 450.0
+    tables["Claim"]["status"] = "approved"
+    original_tables = {name: frame.copy(deep=True) for name, frame in tables.items()}
+    original_scenario = scenario.model_copy(deep=True)
+
+    workflows = ai_judge.complete_workflows(tables, scenario)
+    serialized = str(workflows)
+
+    assert "1980-01-02" not in serialized
+    assert "2026-11-10" not in serialized
+    assert "risk_score" not in serialized
+    assert "billed_amount" not in serialized
+    assert "patient_id" not in serialized
+    assert "claim_id" not in serialized
+    assert "approved" not in serialized
+    assert "status" not in serialized
+    assert "diagnosis" in serialized
+    assert "procedure" in serialized
+    assert "age_group" in serialized
+    assert "derived_age_group" in serialized
+    for table_name, original in original_tables.items():
+        pd.testing.assert_frame_equal(tables[table_name], original)
+    assert scenario == original_scenario
+
+
+def test_semantic_projection_excludes_opaque_codes_but_keeps_descriptions():
+    projected = ai_judge._semantic_row(
+        {
+            "procedure_name": "99214",
+            "procedure_description": "Established patient office visit",
+            "diagnosis_code": "E11.9",
+            "diagnosis_description": "Type 2 diabetes mellitus",
+            "product_sku": "sku-023",
+            "specialty": "Endocrinology",
+        },
+        {
+            "procedure_name": "text",
+            "procedure_description": "text",
+            "diagnosis_code": "text",
+            "diagnosis_description": "text",
+            "product_sku": "text",
+            "specialty": "text",
+        },
+    )
+
+    assert "procedure_name" not in projected
+    assert "diagnosis_code" not in projected
+    assert "product_sku" not in projected
+    assert projected["procedure_description"] == "Established patient office visit"
+    assert projected["diagnosis_description"] == "Type 2 diabetes mellitus"
+    assert projected["specialty"] == "Endocrinology"
 
 
 @pytest.mark.parametrize("sample_size", [24, 51])
@@ -220,11 +771,7 @@ def test_audit_sampling_uses_inclusive_target_boundary(
     monkeypatch.setattr(
         ai_judge,
         "_request_structured_audit",
-        lambda *_: JudgeAuditResult(
-            score=1.0,
-            verdict="pass",
-            reasoning="The sampled workflows are plausible.",
-        ),
+        lambda *_: _structured_audit(),
     )
     outcome = ai_judge.run_ai_judge_audit(
         "job-1",
@@ -253,17 +800,421 @@ def test_provider_failure_is_contained_by_judge_boundary(monkeypatch):
     assert "deterministic semantic checks were retained" in outcome.detail
 
 
+def test_out_of_scope_reversed_date_audit_is_discarded(monkeypatch):
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(), _scenario()
+    )
+    workflow_id = workflows[0]["workflowId"]
+    invalid_audit = _structured_audit(
+        score=0.0,
+        verdict="fail",
+        reasoning=(
+            "A diagnosis date of 2026-11-09 occurs after a claim date of "
+            "2026-11-10."
+        ),
+        findings=[{
+            "conflictType": "cross_domain_conflict",
+            "workflowId": workflow_id,
+            "evidence": [
+                {
+                    "table": "Claim",
+                    "field": "claim_date",
+                    "observedValue": "2026-11-10",
+                },
+                {
+                    "table": "Patient",
+                    "field": "diagnosis",
+                    "observedValue": "Type 2 diabetes",
+                },
+            ],
+            "explanation": (
+                "Policy start date 2026-11-03 is after claim date 2026-11-06."
+            ),
+        }],
+    )
+    monkeypatch.setattr(
+        ai_judge, "_request_structured_audit", lambda *_: invalid_audit
+    )
+
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1",
+        _tables(),
+        _scenario(),
+        {"id": "openai", "model": "judge-model", "key": "secret"},
+    )
+
+    assert outcome.status == "unavailable"
+    assert outcome.result is None
+    assert outcome.sampled_workflows == 30
+    assert "deterministic semantic checks were retained" in outcome.detail
+
+
+@pytest.mark.parametrize(
+    "reasoning,explanation",
+    [
+        (
+            "The workflows lack temporal coherence and status progression.",
+            "Repeated status values show no progression to discharge.",
+        ),
+        (
+            "Type 2 diabetes is more prevalent in older groups.",
+            "The diagnosis is more prevalent in an older age group.",
+        ),
+        (
+            "The procedure is unsupported without further clinical context.",
+            "The procedure is not typically used without additional symptoms.",
+        ),
+        (
+            "The treatment description lacks specificity.",
+            "The procedure lacks specificity for the diagnosis.",
+        ),
+    ],
+)
+def test_grounded_findings_ignore_untrusted_model_wording(
+    monkeypatch, reasoning, explanation
+):
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(), _scenario()
+    )
+    audit = _structured_audit(
+        score=0.5,
+        verdict="warning",
+        reasoning=reasoning,
+        findings=[_clinical_finding(workflows[0], explanation)],
+    )
+    monkeypatch.setattr(
+        ai_judge, "_request_structured_audit", lambda *_: audit
+    )
+
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1",
+        _tables(),
+        _scenario(),
+        {"id": "openai", "model": "judge-model", "key": "secret"},
+    )
+
+    assert outcome.status == "completed"
+    assert outcome.result is not None
+    assert outcome.result.score == 0.967
+    assert outcome.result.verdict == "warning"
+    assert len(outcome.result.flagged_anomalies) == 1
+    anomaly = outcome.result.flagged_anomalies[0]
+    assert "diagnosis does not coherently support the procedure" in anomaly
+    assert explanation not in anomaly
+    assert reasoning not in outcome.result.reasoning
+
+
+def test_finding_must_cite_fields_required_by_conflict_type(monkeypatch):
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(), _scenario()
+    )
+    procedure = workflows[0]["tables"]["Claim"][0]["procedure"]
+    diagnosis = workflows[0]["tables"]["Patient"][0]["diagnosis"]
+    invalid_audit = _structured_audit(
+        score=0.6,
+        verdict="warning",
+        reasoning="One specialty and procedure combination is contradictory.",
+        findings=[{
+            "conflictType": "specialty_procedure_conflict",
+            "workflowId": workflows[0]["workflowId"],
+            "evidence": [
+                {
+                    "table": "Claim",
+                    "field": "procedure",
+                    "observedValue": procedure,
+                },
+                {
+                    "table": "Patient",
+                    "field": "diagnosis",
+                    "observedValue": diagnosis,
+                },
+            ],
+            "explanation": "The specialty contradicts the procedure.",
+        }],
+    )
+    monkeypatch.setattr(
+        ai_judge, "_request_structured_audit", lambda *_: invalid_audit
+    )
+
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1",
+        _tables(),
+        _scenario(),
+        {"id": "openai", "model": "judge-model", "key": "secret"},
+    )
+
+    assert outcome.status == "unavailable"
+    assert outcome.result is None
+
+
+def test_uncited_model_demographic_wording_is_not_published(monkeypatch):
+    scenario = _scenario()
+    scenario.schemas["Patient"]["sex"] = "text"
+    tables = _tables()
+    tables["Patient"]["sex"] = "male"
+    workflows = ai_judge.sample_complete_workflows("job-1", tables, scenario)
+    audit = _structured_audit(
+        score=0.0,
+        verdict="fail",
+        reasoning="One diagnosis and procedure pairing is clinically contradictory.",
+        findings=[_clinical_finding(
+            workflows[0],
+            "This procedure is clinically contradictory for a male patient.",
+        )],
+    )
+    monkeypatch.setattr(
+        ai_judge, "_request_structured_audit", lambda *_: audit
+    )
+
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1",
+        tables,
+        scenario,
+        {"id": "openai", "model": "judge-model", "key": "secret"},
+    )
+
+    assert outcome.status == "completed"
+    assert outcome.result is not None
+    assert len(outcome.result.flagged_anomalies) == 1
+    assert "male patient" not in outcome.result.flagged_anomalies[0]
+    assert "diagnosis does not coherently support the procedure" in (
+        outcome.result.flagged_anomalies[0]
+    )
+
+
+@pytest.mark.parametrize(
+    "affected,expected_score,expected_verdict",
+    [
+        (0, 1.0, "pass"),
+        (2, 0.92, "warning"),
+        (5, 0.8, "fail"),
+        (10, 0.6, "fail"),
+    ],
+)
+def test_judge_score_and_verdict_are_calibrated_across_complete_sample(
+    affected, expected_score, expected_verdict
+):
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(25), _scenario(25)
+    )
+    structured = _structured_audit(
+        score=0.0 if affected else 1.0,
+        verdict="fail" if affected else "pass",
+        reasoning=(
+            "Supported clinical contradictions were found."
+            if affected
+            else "The sampled workflows are semantically plausible."
+        ),
+        findings=[_clinical_finding(workflow) for workflow in workflows[:affected]],
+    )
+
+    result = ai_judge._validated_public_audit(structured, workflows)
+
+    assert result.score == expected_score
+    assert result.verdict == expected_verdict
+    assert len(result.flagged_anomalies) == affected
+
+
+def test_multiple_findings_for_one_workflow_count_once_in_calibration():
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(25), _scenario(25)
+    )
+    workflow = workflows[0]
+    patient = workflow["tables"]["Patient"][0]
+    claim = workflow["tables"]["Claim"][0]
+    findings = [
+        _clinical_finding(workflow),
+        {
+            "conflictType": "cross_domain_conflict",
+            "workflowId": workflow["workflowId"],
+            "evidence": [
+                {
+                    "table": "Patient",
+                    "field": "diagnosis",
+                    "observedValue": patient["diagnosis"],
+                },
+                {
+                    "table": "Claim",
+                    "field": "procedure",
+                    "observedValue": claim["procedure"],
+                },
+            ],
+            "explanation": "The cross-table diagnosis and procedure conflict.",
+        },
+    ]
+    structured = _structured_audit(
+        score=0.0,
+        verdict="fail",
+        reasoning="Two supported contradictions affect one workflow.",
+        findings=findings,
+    )
+
+    result = ai_judge._validated_public_audit(structured, workflows)
+
+    assert result.score == 0.96
+    assert result.verdict == "warning"
+    assert len(result.flagged_anomalies) == 2
+
+
+def test_supported_findings_survive_invalid_findings_and_model_reasoning():
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(25), _scenario(25)
+    )
+    valid_finding = _clinical_finding(workflows[0])
+    invalid_finding = _clinical_finding(
+        workflows[1],
+        "The procedure is not typically used without further clinical context.",
+    )
+    invalid_finding["evidence"][1]["observedValue"] = "Fabricated procedure"
+    structured = _structured_audit(
+        score=0.0,
+        verdict="fail",
+        reasoning="A date occurs after another date and violates temporal ordering.",
+        findings=[valid_finding, invalid_finding],
+    )
+
+    result = ai_judge._validated_public_audit(structured, workflows)
+
+    assert result.score == 0.96
+    assert result.verdict == "warning"
+    assert len(result.flagged_anomalies) == 1
+    assert workflows[0]["workflowId"] in result.flagged_anomalies[0]
+    assert workflows[1]["workflowId"] not in result.flagged_anomalies[0]
+    assert result.reasoning == (
+        "1 validated semantic anomaly was found across 1 of 25 sampled workflows. "
+        "1 model finding did not qualify."
+    )
+    assert "temporal ordering" not in result.reasoning
+    assert "not typically used" not in result.flagged_anomalies[0]
+    assert "diagnosis does not coherently support the procedure" in (
+        result.flagged_anomalies[0]
+    )
+
+
+@pytest.mark.parametrize(
+    "table,field,value",
+    [
+        ("Unknown", "diagnosis", "Type 2 diabetes"),
+        ("Patient", "unknown_field", "Type 2 diabetes"),
+        ("Patient", "diagnosis", "Fabricated diagnosis"),
+    ],
+)
+def test_ungrounded_judge_evidence_is_discarded(
+    monkeypatch, table, field, value
+):
+    workflows = ai_judge.sample_complete_workflows(
+        "job-1", _tables(), _scenario()
+    )
+    procedure = workflows[0]["tables"]["Claim"][0]["procedure"]
+    invalid_audit = _structured_audit(
+        score=0.4,
+        verdict="warning",
+        reasoning="One clinical relationship needs review.",
+        findings=[{
+            "conflictType": "diagnosis_procedure_conflict",
+            "workflowId": workflows[0]["workflowId"],
+            "evidence": [
+                {
+                    "table": table,
+                    "field": field,
+                    "observedValue": value,
+                },
+                {
+                    "table": "Claim",
+                    "field": "procedure",
+                    "observedValue": procedure,
+                },
+            ],
+            "explanation": "The cited clinical relationship is unsupported.",
+        }],
+    )
+    monkeypatch.setattr(
+        ai_judge, "_request_structured_audit", lambda *_: invalid_audit
+    )
+
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1",
+        _tables(),
+        _scenario(),
+        {"id": "openai", "model": "judge-model", "key": "secret"},
+    )
+
+    assert outcome.status == "unavailable"
+    assert outcome.result is None
+
+
+def test_unavailable_judge_does_not_change_other_evaluation_results():
+    scenario = _scenario(3)
+    scenario.paths = scenario.paths[:1]
+    tables = _tables(3)
+
+    baseline_metrics, baseline_result, baseline_total, baseline_records = (
+        _evaluation_metrics(
+            tables,
+            scenario.schemas,
+            scenario,
+            return_details=True,
+        )
+    )
+    unavailable_metrics, unavailable_result, unavailable_total, unavailable_records = (
+        _evaluation_metrics(
+            tables,
+            scenario.schemas,
+            scenario,
+            return_details=True,
+            judge_audit=None,
+            judge_detail=(
+                "AI Judge was unavailable; deterministic semantic checks were retained."
+            ),
+        )
+    )
+
+    baseline_non_judge = {
+        metric.key: metric.model_dump(by_alias=True)
+        for metric in baseline_metrics
+        if metric.key != "semantic_correctness"
+    }
+    unavailable_non_judge = {
+        metric.key: metric.model_dump(by_alias=True)
+        for metric in unavailable_metrics
+        if metric.key != "semantic_correctness"
+    }
+    assert unavailable_non_judge == baseline_non_judge
+    assert unavailable_result == baseline_result
+    assert unavailable_total == baseline_total
+    assert unavailable_records == baseline_records
+
+
 def test_successful_audit_uses_minimized_workflows(monkeypatch):
     captured = {}
+    workflow_id = ai_judge.sample_complete_workflows(
+        "job-1", _tables(), _scenario()
+    )[0]["workflowId"]
 
     def respond(provider, prompt):
         captured["provider"] = provider
         captured["prompt"] = prompt
-        return JudgeAuditResult(
+        return _structured_audit(
             score=0.82,
             verdict="warning",
-            reasoning="Most workflows are plausible.",
-            flaggedAnomalies=["One procedure needs review."],
+            reasoning="One diagnosis and procedure pairing needs review.",
+            findings=[{
+                "conflictType": "diagnosis_procedure_conflict",
+                "workflowId": workflow_id,
+                "evidence": [
+                    {
+                        "table": "Patient",
+                        "field": "diagnosis",
+                        "observedValue": "Type 2 diabetes",
+                    },
+                    {
+                        "table": "Claim",
+                        "field": "procedure",
+                        "observedValue": "Routine follow-up",
+                    },
+                ],
+                "explanation": "The diagnosis and procedure pairing needs review.",
+            }],
         )
 
     monkeypatch.setattr(ai_judge, "_request_structured_audit", respond)
@@ -276,9 +1227,12 @@ def test_successful_audit_uses_minimized_workflows(monkeypatch):
     assert outcome.status == "completed"
     assert outcome.sampled_workflows == 30
     assert outcome.result and outcome.result.verdict == "warning"
+    assert len(outcome.result.flagged_anomalies) == 1
+    assert workflow_id in outcome.result.flagged_anomalies[0]
     assert "Sensitive Patient" not in captured["prompt"]
     assert "@example.test" not in captured["prompt"]
     assert "secret" not in captured["prompt"]
+    assert "Declared rules:" not in captured["prompt"]
 
 
 @pytest.mark.parametrize(
@@ -378,6 +1332,29 @@ def test_historical_report_omits_json_audit_and_explains_html_state():
     assert "An AI Judge audit was not recorded for this run" in _evaluation_report_html(
         "historical", stats
     )
+
+
+def test_unavailable_judge_report_explains_evidence_validation_fallback():
+    stats = _stats()
+    stats.evaluation_metrics = [
+        EvaluationMetric(
+            key="semantic_correctness",
+            label="Semantic correctness",
+            status="pass",
+            value="100.0%",
+            detail=(
+                "Checks declared numeric minimum and maximum constraints. "
+                "AI Judge was unavailable; deterministic semantic checks were retained."
+            ),
+            violations=0,
+        )
+    ]
+
+    report = _evaluation_report_html("unavailable", stats)
+
+    assert "AI Judge response was unavailable or did not pass evidence validation" in report
+    assert "Deterministic evaluation results were retained" in report
+    assert "audit was not recorded" not in report
 
 
 def test_judge_provider_failure_does_not_fail_or_retry_generation(monkeypatch, tmp_path):
