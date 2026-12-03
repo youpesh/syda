@@ -1,5 +1,3 @@
-# Dokploy Production Docker Compose Stack
-# Official production environment with Cloudflare Tunnel public ingress (https://mlgate.ai)
 services:
   postgres:
     image: postgres:16-alpine
@@ -7,12 +5,12 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-syda}
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-syda}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-syda_gcp_secure_password_2026}
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d syda"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-syda} -d ${POSTGRES_DB:-syda}"]
       interval: 5s
       timeout: 5s
       retries: 5
@@ -23,10 +21,10 @@ services:
     container_name: syda-backend
     restart: unless-stopped
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-syda}
-      CORS_ORIGINS: "https://mlgate.ai,https://www.mlgate.ai"
-      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?Configure a secure production auth secret key}
-      COOKIE_SECURE: "true"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-syda}:${POSTGRES_PASSWORD:-syda_gcp_secure_password_2026}@postgres:5432/${POSTGRES_DB:-syda}
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-c990f4c5683f7503e8574cd8333b745b3da643afdb498786436ca0792fb43855}
+      COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      CORS_ORIGINS: ${CORS_ORIGINS:-*}
     volumes:
       - job_data:/app/platform/backend/data/jobs
       - settings_data:/app/platform/backend/data/settings
@@ -46,8 +44,8 @@ services:
     restart: unless-stopped
     command: ["uv", "run", "python", "-m", "app.worker"]
     environment:
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-syda}
-      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:?Configure a secure production auth secret key}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-syda}:${POSTGRES_PASSWORD:-syda_gcp_secure_password_2026}@postgres:5432/${POSTGRES_DB:-syda}
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-c990f4c5683f7503e8574cd8333b745b3da643afdb498786436ca0792fb43855}
     volumes:
       - job_data:/app/platform/backend/data/jobs
       - settings_data:/app/platform/backend/data/settings
@@ -61,19 +59,14 @@ services:
     pull_policy: always
     container_name: syda-frontend
     restart: unless-stopped
+    ports:
+      - "80:3000"
+      - "3000:3000"
     environment:
       PORT: 3000
       BACKEND_URL: http://backend:8000
     depends_on:
       - backend
-
-  cloudflared:
-    image: cloudflare/cloudflared:latest
-    container_name: syda-production-tunnel
-    restart: unless-stopped
-    command: tunnel run --token ${CLOUDFLARE_TUNNEL_TOKEN:?Set production Cloudflare tunnel token}
-    depends_on:
-      - frontend
 
 volumes:
   postgres_data:
