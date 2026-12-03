@@ -714,6 +714,71 @@ def test_semantic_projection_excludes_opaque_codes_but_keeps_descriptions():
     assert projected["specialty"] == "Endocrinology"
 
 
+def test_diagnosis_table_labels_survive_projection_and_ground_findings():
+    projected = ai_judge._semantic_row(
+        {"icd10": "M81.0", "diagnosis_icd10cm": "M81.0", "name": "Early-onset osteoporosis"},
+        None,
+        "Diagnosis",
+    )
+    assert projected == {"name": "Early-onset osteoporosis"}
+    assert ai_judge._semantic_row({"name": "Synthetic Patient"}, None, "Patient") == {}
+
+    workflow = {
+        "workflowId": "id_workflow",
+        "tables": {
+            "Patient": [{"age_group": "young_adult"}],
+            "Diagnosis": [projected],
+        },
+    }
+    audit = _structured_audit(findings=[{
+        "conflictType": "age_diagnosis_conflict",
+        "workflowId": "id_workflow",
+        "evidence": [
+            {"table": "Patient", "field": "age_group", "observedValue": "young_adult"},
+            {"table": "Diagnosis", "field": "name", "observedValue": projected["name"]},
+        ],
+    }])
+    result = ai_judge._validated_public_audit(audit, [workflow])
+    assert result.verdict == "pass"
+    assert result.flagged_anomalies == []
+    assert "1 model finding did not qualify" in result.reasoning
+
+
+def test_code_only_diagnosis_skips_model_and_explains_report(monkeypatch):
+    tables = _tables(25)
+    tables["Patient"] = tables["Patient"].drop(columns=["diagnosis"])
+    tables["Diagnosis"] = tables.pop("Claim").drop(columns=["procedure"])
+    tables["Diagnosis"]["icd10"] = "M81.0"
+    scenario = _scenario(25)
+    scenario.workflow = ["Patient", "Diagnosis"]
+    scenario.paths[0].steps = scenario.workflow
+    scenario.schemas["Patient"].pop("diagnosis")
+    scenario.schemas.pop("Claim")
+    scenario.schemas["Diagnosis"] = {"icd10": "text"}
+
+    def unexpected_request(*_):
+        pytest.fail("A code-only diagnosis must not trigger a model request.")
+
+    monkeypatch.setattr(ai_judge, "_request_structured_audit", unexpected_request)
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1", tables, scenario, {"id": "openai", "model": "judge-model", "key": "secret"}
+    )
+    assert outcome.status == "insufficient_data"
+    assert outcome.sampled_workflows == 25
+    assert outcome.result is None
+    stats = _stats()
+    stats.evaluation_metrics = [
+        EvaluationMetric(
+            key="semantic_correctness", label="Semantic correctness", status="pass",
+            value="100.0%", detail=outcome.detail, violations=0,
+        )
+    ]
+    assert "AI Judge not evaluated: insufficient descriptive clinical evidence" in (
+        _evaluation_report_html("job-1", stats)
+    )
+    assert "judgeAudit" not in _evaluation_report_payload("job-1", stats)
+
+
 @pytest.mark.parametrize("sample_size", [24, 51])
 def test_sample_size_must_remain_within_card_scope(sample_size):
     with pytest.raises(ValueError, match="between 25 and 50"):
@@ -1100,7 +1165,7 @@ def test_supported_findings_survive_invalid_findings_and_model_reasoning():
     ],
 )
 def test_ungrounded_judge_evidence_is_discarded(
-    monkeypatch, table, field, value
+    monkeypatch, caplog, table, field, value
 ):
     workflows = ai_judge.sample_complete_workflows(
         "job-1", _tables(), _scenario()
@@ -1141,6 +1206,24 @@ def test_ungrounded_judge_evidence_is_discarded(
 
     assert outcome.status == "unavailable"
     assert outcome.result is None
+    assert "stage=evidence_validation" in caplog.text
+    assert ("unknown_field" if table == "Unknown" or field == "unknown_field"
+            else "value_mismatch") in caplog.text
+    assert value not in caplog.text
+
+
+def test_invalid_structured_response_logs_parsing_stage_without_payload(monkeypatch, caplog):
+    def invalid_response(*_):
+        return ai_judge._StructuredJudgeAudit.model_validate({"findings": "PRIVATE_TEXT"})
+
+    monkeypatch.setattr(ai_judge, "_request_structured_audit", invalid_response)
+    outcome = ai_judge.run_ai_judge_audit(
+        "job-1", _tables(), _scenario(),
+        {"id": "openai", "model": "judge-model", "key": "secret"},
+    )
+    assert outcome.status == "unavailable"
+    assert "stage=response_parsing" in caplog.text
+    assert "PRIVATE_TEXT" not in caplog.text
 
 
 def test_unavailable_judge_does_not_change_other_evaluation_results():

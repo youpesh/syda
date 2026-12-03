@@ -437,16 +437,22 @@ def _evaluation_report_html(
             ),
             None,
         )
-        judge_unavailable = bool(
-            semantic and "AI Judge was unavailable" in semantic.detail
-        )
-        missing_audit_message = (
-            "The AI Judge response was unavailable or did not pass evidence "
-            "validation. Deterministic evaluation results were retained."
-            if judge_unavailable
-            else "An AI Judge audit was not recorded for this run. Existing "
-            "deterministic evaluation results remain available below."
-        )
+        semantic_detail = semantic.detail if semantic else ""
+        if "sampled workflows lacked sufficient descriptive clinical evidence" in semantic_detail:
+            missing_audit_message = (
+                "AI Judge not evaluated: insufficient descriptive clinical evidence. "
+                "Deterministic evaluation results were retained."
+            )
+        elif "AI Judge was unavailable" in semantic_detail:
+            missing_audit_message = (
+                "The AI Judge response was unavailable or did not pass evidence "
+                "validation. Deterministic evaluation results were retained."
+            )
+        else:
+            missing_audit_message = (
+                "An AI Judge audit was not recorded for this run. Existing "
+                "deterministic evaluation results remain available below."
+            )
         judge_section = (
             "<section><h2>AI Judge Audit</h2>"
             f"<p>{html.escape(missing_audit_message)}</p></section>"

@@ -7,12 +7,13 @@ import json
 import logging
 import math
 import re
+from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Literal
 
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from syda.llm import LLMClient
 from syda.schemas import ModelConfig
@@ -50,7 +51,23 @@ _NUMERIC_TYPES = frozenset(
     {"decimal", "double", "float", "integer", "number", "numeric", "real"}
 )
 _DATE_TYPES = frozenset({"date", "datetime", "time", "timestamp"})
-_OPAQUE_CODE_FIELD_PARTS = frozenset({"code", "cpt", "hcpcs", "icd", "ndc", "sku"})
+_OPAQUE_CODE_FIELD_PARTS = frozenset(
+    {"code", "cpt", "hcpcs", "icd", "icd9", "icd10", "icd11", "ndc", "sku"}
+)
+_CLINICAL_LABEL_TABLE_ROLES = {
+    "diagnosis": "diagnosis",
+    "diagnoses": "diagnosis",
+    "procedure": "procedure",
+    "procedures": "procedure",
+    "treatment": "procedure",
+    "treatment_plan": "procedure",
+    "treatmentplan": "procedure",
+}
+_CLINICAL_LABEL_FIELDS = frozenset({"name", "label", "description"})
+_INSUFFICIENT_EVIDENCE_DETAIL = (
+    "AI Judge not evaluated because the sampled workflows lacked sufficient "
+    "descriptive clinical evidence. Deterministic evaluation results were retained."
+)
 _OPAQUE_NUMERIC_CODE = re.compile(r"^\d{4,12}$")
 _OPAQUE_CLINICAL_CODE = re.compile(r"^[A-Za-z]\d{2,5}(?:\.\d{1,4})?$")
 _OPAQUE_NAMED_CODE = re.compile(r"^[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*$")
@@ -251,6 +268,18 @@ class _NonqualifyingFinding(ValueError):
     """A grounded model finding that is too uncertain to become an anomaly."""
 
 
+class _RejectedFinding(ValueError):
+    """A finding rejected with a fixed diagnostic code."""
+
+
+class _EvidenceValidationError(ValueError):
+    """Every proposed finding failed evidence validation."""
+
+    def __init__(self, rejection_counts: Counter[str]) -> None:
+        super().__init__("no Judge findings passed evidence validation")
+        self.rejection_counts = rejection_counts
+
+
 def _normalized_field(name: Any) -> str:
     return str(name).strip().lower().replace("-", "_").replace(" ", "_")
 
@@ -312,7 +341,7 @@ def _is_numeric_field(name: Any, definition: Any, value: Any) -> bool:
     )
 
 
-def _is_opaque_code_value(name: Any, value: Any) -> bool:
+def _is_opaque_code_value(name: Any, value: Any, table: str = "") -> bool:
     """Return whether a compact value is a code rather than semantic text."""
     if value is None or isinstance(value, (bool, int, float)):
         return False
@@ -321,7 +350,10 @@ def _is_opaque_code_value(name: Any, value: Any) -> bool:
         return False
     normalized = _normalized_field(name)
     field_parts = set(normalized.split("_"))
-    semantic_field = any(
+    semantic_field = (
+        normalized in _CLINICAL_LABEL_FIELDS
+        and _normalized_field(table) in _CLINICAL_LABEL_TABLE_ROLES
+    ) or any(
         part in normalized
         for part in (
             "diagnosis",
@@ -335,7 +367,10 @@ def _is_opaque_code_value(name: Any, value: Any) -> bool:
             "specialty",
         )
     )
-    explicit_code_field = bool(field_parts & _OPAQUE_CODE_FIELD_PARTS)
+    explicit_code_field = bool(
+        field_parts & _OPAQUE_CODE_FIELD_PARTS
+        or any(re.fullmatch(r"icd(?:9|10|11)(?:cm|pcs)?", part) for part in field_parts)
+    )
     return (
         (semantic_field and bool(_OPAQUE_NUMERIC_CODE.fullmatch(text)))
         or (semantic_field and bool(_OPAQUE_CLINICAL_CODE.fullmatch(text)))
@@ -414,12 +449,18 @@ def _pseudonym(value: Any) -> str | None:
 def _semantic_row(
     row: dict[str, Any],
     table_schema: dict[str, Any] | None,
+    table_name: str = "",
 ) -> dict[str, Any]:
     """Return an isolated semantic projection without deterministic-only evidence."""
     sanitized: dict[str, Any] = {}
     for field, value in row.items():
         normalized = _normalized_field(field)
-        if normalized in {_INSTANCE_FIELD, _PATH_FIELD} or _is_sensitive_field(field):
+        clinical_name = normalized == "name" and _normalized_field(
+            table_name
+        ) in _CLINICAL_LABEL_TABLE_ROLES
+        if normalized in {_INSTANCE_FIELD, _PATH_FIELD} or (
+            _is_sensitive_field(field) and not clinical_name
+        ):
             continue
         definition = (table_schema or {}).get(str(field))
         if _is_identifier_field(field) or _is_lifecycle_field(field):
@@ -436,7 +477,7 @@ def _semantic_row(
             field, definition, value
         ):
             continue
-        if _is_opaque_code_value(field, value):
+        if _is_opaque_code_value(field, value, table_name):
             continue
         safe_value = _safe_scalar(value)
         if safe_value is not None:
@@ -506,7 +547,7 @@ def complete_workflows(
                 break
             table_schema = (scenario.schemas or {}).get(table_name, {})
             workflow_tables[table_name] = [
-                _semantic_row(row, table_schema)
+                _semantic_row(row, table_schema, table_name)
                 for row in rows.to_dict(orient="records")
             ]
         if complete:
@@ -572,9 +613,12 @@ def _request_structured_audit(
     )
 
 
-def _field_roles(field: str) -> set[str]:
+def _field_roles(field: str, table: str = "") -> set[str]:
     normalized = _normalized_field(field)
     roles: set[str] = set()
+    label_role = _CLINICAL_LABEL_TABLE_ROLES.get(_normalized_field(table))
+    if label_role and normalized in _CLINICAL_LABEL_FIELDS:
+        roles.add(label_role)
     if "age_group" in normalized:
         roles.add("age")
     if normalized == "sex" or normalized.endswith("_sex"):
@@ -615,7 +659,7 @@ def _supports_explicit_age_conflict(finding: _JudgeFinding) -> bool:
     age_bounds: tuple[int, int] | None = None
     diagnosis_texts: list[str] = []
     for reference in finding.evidence:
-        roles = _field_roles(reference.field)
+        roles = _field_roles(reference.field, reference.table)
         if "age" in roles:
             age_bounds = _age_bounds(reference.observed_value)
         if "diagnosis" in roles:
@@ -638,7 +682,7 @@ def _supports_explicit_sex_conflict(finding: _JudgeFinding) -> bool:
     cited_sexes: set[str] = set()
     clinical_texts: list[str] = []
     for reference in finding.evidence:
-        roles = _field_roles(reference.field)
+        roles = _field_roles(reference.field, reference.table)
         if "sex" in roles:
             normalized_sex = _SEX_VALUE_ALIASES.get(
                 _normalized_field(reference.observed_value)
@@ -670,7 +714,7 @@ def _validate_finding_scope(
     }
     required = required_roles.get(finding.conflict_type)
     if required is not None and not required <= evidence_roles:
-        raise ValueError("finding lacks evidence required by its conflict type")
+        raise _RejectedFinding("missing_evidence_roles")
     if (
         finding.conflict_type == "age_diagnosis_conflict"
         and not _supports_explicit_age_conflict(finding)
@@ -683,13 +727,13 @@ def _validate_finding_scope(
             "sex" in evidence_roles
             and bool({"diagnosis", "procedure"} & evidence_roles)
         ):
-            raise ValueError("sex-clinical finding lacks sex and clinical evidence")
+            raise _RejectedFinding("missing_evidence_roles")
         if not _supports_explicit_sex_conflict(finding):
             raise _NonqualifyingFinding(
                 "sex finding is not an explicit sex-specific incompatibility"
             )
     if finding.conflict_type == "cross_domain_conflict" and len(evidence_tables) < 2:
-        raise ValueError("cross-domain finding requires cross-table evidence")
+        raise _RejectedFinding("missing_evidence_roles")
 
 
 def _evidence_index(
@@ -716,19 +760,20 @@ def _same_evidence_value(observed: Any, supplied: Any) -> bool:
 def _validated_public_audit(
     audit: _StructuredJudgeAudit,
     workflows: list[dict[str, Any]],
+    *,
+    job_id: str | None = None,
 ) -> JudgeAuditResult:
     """Keep grounded findings and exclude unsupported model output."""
     evidence_index = _evidence_index(workflows)
     anomalies: list[str] = []
     affected_workflows: set[str] = set()
     seen_findings: set[tuple[Any, ...]] = set()
-    excluded_findings = 0
-    nonqualifying_findings = 0
+    rejections: Counter[str] = Counter()
     for finding in audit.findings:
         try:
             tables = evidence_index.get(finding.workflow_id)
             if tables is None:
-                raise ValueError("finding cites an unknown sampled workflow")
+                raise _RejectedFinding("unknown_workflow")
 
             rendered_evidence: list[str] = []
             identity_references: list[tuple[str, str, str]] = []
@@ -738,17 +783,19 @@ def _validated_public_audit(
                 table = _normalized_field(reference.table)
                 field = _normalized_field(reference.field)
                 supplied_values = tables.get(table, {}).get(field)
-                if supplied_values is None or not any(
+                if supplied_values is None:
+                    raise _RejectedFinding("unknown_field")
+                if not any(
                     _same_evidence_value(reference.observed_value, value)
                     for value in supplied_values
                 ):
-                    raise ValueError("finding cites evidence not present in the sample")
+                    raise _RejectedFinding("value_mismatch")
                 safe_value = _safe_scalar(reference.observed_value)
                 rendered_evidence.append(
                     f"{reference.table}.{reference.field}={safe_value!s}"
                 )
                 evidence_tables.add(table)
-                evidence_roles.update(_field_roles(field))
+                evidence_roles.update(_field_roles(field, table))
                 identity_references.append(
                     (table, field, json.dumps(safe_value, sort_keys=True))
                 )
@@ -761,7 +808,7 @@ def _validated_public_audit(
                 tuple(sorted(identity_references)),
             )
             if identity_key in seen_findings:
-                excluded_findings += 1
+                rejections["duplicate"] += 1
                 continue
             seen_findings.add(identity_key)
             affected_workflows.add(finding.workflow_id)
@@ -771,13 +818,19 @@ def _validated_public_audit(
                 f"Evidence: {', '.join(rendered_evidence)}."
             )
         except _NonqualifyingFinding:
-            excluded_findings += 1
-            nonqualifying_findings += 1
+            rejections["nonqualifying"] += 1
+        except _RejectedFinding as error:
+            rejections[str(error)] += 1
         except (TypeError, ValueError):
-            excluded_findings += 1
+            rejections["invalid_evidence"] += 1
 
-    if audit.findings and not anomalies and not nonqualifying_findings:
-        raise ValueError("no Judge findings passed evidence validation")
+    if audit.findings and not anomalies and not rejections["nonqualifying"]:
+        raise _EvidenceValidationError(rejections)
+    if job_id and rejections:
+        logger.info(
+            "AI Judge job %s (stage=evidence_validation, accepted=%d, rejected=%s)",
+            job_id, len(anomalies), dict(rejections),
+        )
 
     affected_ratio = len(affected_workflows) / max(1, len(workflows))
     calibrated_score = round(1.0 - affected_ratio, 3)
@@ -799,6 +852,7 @@ def _validated_public_audit(
             f"{len(workflows)} sampled {sampled_workflow_label}."
         )
     )
+    excluded_findings = sum(rejections.values())
     if excluded_findings:
         finding_label = "finding" if excluded_findings == 1 else "findings"
         reasoning += f" {excluded_findings} model {finding_label} did not qualify."
@@ -808,6 +862,30 @@ def _validated_public_audit(
         verdict=calibrated_verdict,
         reasoning=reasoning,
         flagged_anomalies=anomalies,
+    )
+
+
+def _lacks_semantic_evidence(workflows: list[dict[str, Any]]) -> bool:
+    tables = [
+        (name, rows)
+        for workflow in workflows
+        for name, rows in workflow["tables"].items()
+    ]
+    if not any(rows and any(row for row in rows) for _, rows in tables):
+        return True
+    # A diagnosis-table workflow with no descriptive clinical labels cannot
+    # support a clinical audit from demographics and opaque codes alone.
+    if not any(
+        _CLINICAL_LABEL_TABLE_ROLES.get(_normalized_field(name)) == "diagnosis"
+        for name, _ in tables
+    ):
+        return False
+    return not any(
+        isinstance(value, str) and value.strip()
+        and _field_roles(field, name) & {"diagnosis", "procedure"}
+        for name, rows in tables
+        for row in rows
+        for field, value in row.items()
     )
 
 
@@ -846,6 +924,17 @@ def run_ai_judge_audit(
             ),
             sampled_workflows=len(workflows),
         )
+    if _lacks_semantic_evidence(workflows):
+        logger.info(
+            "AI Judge skipped for job %s (reason=insufficient_semantic_evidence, sampled=%d)",
+            job_id, len(workflows),
+        )
+        return JudgeAuditOutcome(
+            result=None,
+            status="insufficient_data",
+            detail=_INSUFFICIENT_EVIDENCE_DETAIL,
+            sampled_workflows=len(workflows),
+        )
 
     prompt = (
         "Audit the following synthetic workflow sample against the evaluation criteria. "
@@ -858,14 +947,21 @@ def run_ai_judge_audit(
         f"Sampled complete workflows: {len(workflows)}\n"
         f"Workflow evidence:\n{json.dumps(workflows, ensure_ascii=True, separators=(',', ':'))}"
     )
+    stage = "model_request"
     try:
         structured_result = _request_structured_audit(provider, prompt)
-        result = _validated_public_audit(structured_result, workflows)
+        stage = "evidence_validation"
+        result = _validated_public_audit(structured_result, workflows, job_id=job_id)
     except Exception as error:
+        if stage == "model_request" and isinstance(error, ValidationError):
+            stage = "response_parsing"
+        counts = (
+            dict(error.rejection_counts) if isinstance(error, _EvidenceValidationError)
+            else {}
+        )
         logger.warning(
-            "AI Judge audit unavailable for job %s (error_type=%s)",
-            job_id,
-            type(error).__name__,
+            "AI Judge audit unavailable for job %s (stage=%s, error_type=%s, rejected=%s)",
+            job_id, stage, type(error).__name__, counts,
         )
         return JudgeAuditOutcome(
             result=None,

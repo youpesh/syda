@@ -123,6 +123,14 @@ export function EvaluationReport({ stats, jobId }: { stats?: JobStats; jobId?: s
     (metric) => metric.key === "semantic_correctness",
   );
   const judgeUnavailable = semanticMetric?.detail.includes("AI Judge was unavailable") ?? false;
+  const judgeInsufficientEvidence = semanticMetric?.detail.includes(
+    "sampled workflows lacked sufficient descriptive clinical evidence",
+  ) ?? false;
+  const missingJudgeMessage = judgeInsufficientEvidence
+    ? "AI Judge not evaluated: insufficient descriptive clinical evidence. Deterministic evaluation results were retained."
+    : judgeUnavailable
+      ? "The AI Judge response was unavailable or did not pass evidence validation. Deterministic evaluation results were retained."
+      : "An AI Judge audit was not recorded for this run. Existing deterministic evaluation results remain available below.";
   const judge = judgeAudit ? judgePresentation[judgeAudit.verdict] : undefined;
   const visibleJudgeAnomalies = judgeAudit?.flaggedAnomalies.slice(0, MAX_VISIBLE_JUDGE_ANOMALIES) ?? [];
   const judgeAnomaliesTruncated = Boolean(
@@ -212,9 +220,7 @@ export function EvaluationReport({ stats, jobId }: { stats?: JobStats; jobId?: s
               <div>
                 <h3 className="text-sm font-medium" id="ai-judge-audit-title">AI Judge Audit</h3>
                 <p className="mt-1 text-sm text-muted-foreground">
-                  {judgeUnavailable
-                    ? "The AI Judge response was unavailable or did not pass evidence validation. Deterministic evaluation results were retained."
-                    : "An AI Judge audit was not recorded for this run. Existing deterministic evaluation results remain available below."}
+                  {missingJudgeMessage}
                 </p>
               </div>
             </div>
